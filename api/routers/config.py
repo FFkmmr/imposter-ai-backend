@@ -1,9 +1,12 @@
+import copy
 from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from database import get_db
 from models import FeatureConfig
 from auth import require_api_key
+from config import get_settings
+import runtime_settings
 
 router = APIRouter(tags=["Config"])
 
@@ -65,7 +68,10 @@ async def get_config(response: Response, db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(FeatureConfig))
     rows = result.scalars().all()
 
-    config = dict(DEFAULT_CONFIG)
+    config = copy.deepcopy(DEFAULT_CONFIG)
+    config["features"]["ai_theme"]["premium_daily_limit"] = await runtime_settings.setting_value(
+        db, "ai_theme_premium_daily_limit", get_settings()
+    )
     for row in rows:
         config[row.key] = row.value
 

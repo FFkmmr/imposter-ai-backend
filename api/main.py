@@ -1,6 +1,6 @@
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from routers import users, categories, ai, config, webhooks, admin
+from routers import users, categories, ai, config, webhooks, admin, crm_admin
 
 app = FastAPI(
     title="Imposter AI API",
@@ -15,6 +15,7 @@ app.include_router(ai.router, prefix="/v1")
 app.include_router(config.router, prefix="/v1")
 app.include_router(webhooks.router, prefix="/v1")
 app.include_router(admin.router, prefix="/v1")
+app.include_router(crm_admin.router, prefix="/v1")
 
 
 @app.exception_handler(Exception)

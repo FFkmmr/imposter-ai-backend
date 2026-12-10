@@ -38,6 +38,10 @@ class Settings(BaseSettings):
     # Стоимость одной фактической выдачи AI-слова в POST /ai/generate-theme.
     ai_theme_token_cost: int = 1
 
+    # Ключ(и) Fernet для секретов, записанных из CRM (/v1/admin/credentials).
+    # Пусто → запись секретов из CRM недоступна, читается значение .env.
+    credentials_encryption_key: str = ""
+
     debug: bool = False
     log_level: str = "INFO"
 

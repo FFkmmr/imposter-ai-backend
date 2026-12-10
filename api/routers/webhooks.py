@@ -13,6 +13,7 @@ import json
 import logging
 import uuid
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -20,7 +21,9 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from config import Settings, get_settings
+import catalog
+import runtime_settings
+from config import get_settings
 from database import get_db
 from models import ProcessedWebhookEvent, User
 
@@ -96,13 +99,31 @@ def _extract_expires_at(payload: dict) -> datetime | None:
         return None
 
 
-def _resolve_token_grant(vendor_product_id: Any, settings: Settings) -> int:
-    """Грант токенов по тиру vendor_product_id. Неизвестный → fallback."""
-    if vendor_product_id and vendor_product_id == settings.subscription_product_weekly:
-        return settings.subscription_tokens_weekly
-    if vendor_product_id and vendor_product_id == settings.subscription_product_yearly:
-        return settings.subscription_tokens_yearly
-    return settings.subscription_tokens_grant
+def _extract_amount(payload: dict, key: str) -> Decimal | None:
+    """Неотрицательное число из event_properties; иначе None («не измерено»)."""
+    raw = _as_dict(payload.get("event_properties")).get(key)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        return None
+    try:
+        value = Decimal(str(raw))
+    except InvalidOperation:
+        return None
+    return value if value.is_finite() and 0 <= value < Decimal("100000000") else None
+
+
+def _extract_currency(payload: dict) -> str | None:
+    raw = _as_dict(payload.get("event_properties")).get("currency")
+    return raw.upper() if isinstance(raw, str) and 0 < len(raw) <= 8 else None
+
+
+async def _resolve_token_grant(db: AsyncSession, vendor_product_id: Any, settings: Any) -> int:
+    """Грант токенов по каталогу (CRM + .env). Неизвестный продукт → fallback."""
+    product = None
+    if isinstance(vendor_product_id, str) and vendor_product_id:
+        product = (await catalog.load(db, settings)).get(vendor_product_id)
+    if product is not None:
+        return product.tokens
+    return await runtime_settings.setting_value(db, "subscription_tokens_grant", settings)
 
 
 @router.post("/adapty/webhook")
@@ -161,6 +182,7 @@ async def adapty_webhook(
         return {"status": "ignored", "reason": "user_not_found"}
 
     expires_at = _extract_expires_at(payload)
+    vendor_product_id = _extract_vendor_product_id(payload)
     tokens_granted = 0
     is_premium: bool
 
@@ -172,8 +194,7 @@ async def adapty_webhook(
         # иначе renewed-событие без expires_at сломало бы проверку истечения в gating.
         if expires_at is not None:
             user.premium_expires_at = expires_at
-        vendor_product_id = _extract_vendor_product_id(payload)
-        tokens_granted = _resolve_token_grant(vendor_product_id, settings)
+        tokens_granted = await _resolve_token_grant(db, vendor_product_id, settings)
         user.tokens += tokens_granted
     else:  # PREMIUM_DEACTIVATION_EVENTS
         is_premium = False
@@ -187,6 +208,11 @@ async def adapty_webhook(
             event_type=event_type,
             customer_user_id=customer_user_id,
             tokens_granted=tokens_granted,
+            user_id=user.id,
+            vendor_product_id=vendor_product_id[:255] if isinstance(vendor_product_id, str) else None,
+            price_usd=_extract_amount(payload, "price_usd"),
+            price_local=_extract_amount(payload, "price_local"),
+            currency=_extract_currency(payload),
         )
     )
 

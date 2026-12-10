@@ -4,6 +4,9 @@ import json
 import random
 import asyncio
 import logging
+import time
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +19,14 @@ from auth import require_api_key, require_admin_api_key
 from rate_limit import check_rate_limit, get_ai_theme_limit_key
 from redis_client import get_redis
 from config import get_settings
+import credentials
+import runtime_settings
+from provider_costs import (
+    UsageRecorder,
+    openai_chat_call,
+    openai_chat_failed_call,
+    openai_moderation_call,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +36,44 @@ BLACKLIST_PATTERNS = [
     r"\b(sex|porn|kill|murder|rape|nazi|terror|bomb|drug|cocaine|fentanyl)\b",
 ]
 _blacklist_re = [re.compile(p, re.IGNORECASE) for p in BLACKLIST_PATTERNS]
+
+
+@dataclass
+class _RequestCtx:
+    """Контекст одного запроса: id лог-строки, действующие ключ/модель, учёт вызовов."""
+
+    user_id: uuid.UUID | None = None
+    api_key: str = ""
+    model: str = ""
+    log_id: uuid.UUID = field(default_factory=uuid.uuid4)
+    started: float = field(default_factory=time.monotonic)
+    usage: UsageRecorder = field(default_factory=UsageRecorder)
+
+    def __post_init__(self) -> None:
+        self.usage.request_log_id = self.log_id
+        self.usage.user_id = self.user_id
+
+    def duration_ms(self) -> int:
+        return int((time.monotonic() - self.started) * 1000)
+
+
+_request_ctx: ContextVar[_RequestCtx | None] = ContextVar("ai_request_ctx", default=None)
+
+
+def _begin(user_id: uuid.UUID | None = None) -> _RequestCtx:
+    ctx = _RequestCtx(user_id=user_id)
+    _request_ctx.set(ctx)
+    return ctx
+
+
+async def _resolve_upstream(db: AsyncSession, ctx: _RequestCtx) -> None:
+    """Действующие ключ и модель: значение из CRM → .env. Недоступный ключ = пустой."""
+    try:
+        ctx.api_key = await credentials.resolve(db, credentials.OPENAI_API_KEY)
+    except credentials.CredentialUnavailableError:
+        logger.error("AI: stored OpenAI key is unavailable", exc_info=True)
+        ctx.api_key = ""
+    ctx.model = await runtime_settings.setting_value(db, "openai_model", get_settings())
 
 
 def _sanitize(topic: str) -> str:
@@ -59,7 +108,12 @@ async def _get_fallback_word(db: AsyncSession, locale: str, mode: str) -> dict:
 
 async def _generate_with_llm(topic: str, locale: str, mode: str, count: int = 1) -> list[dict]:
     settings = get_settings()
-    client = AsyncOpenAI(api_key=settings.openai_api_key)
+    ctx = _request_ctx.get()
+    api_key = ctx.api_key if ctx else settings.openai_api_key
+    model = ctx.model if ctx else settings.openai_model
+    if not api_key:
+        raise RuntimeError("OpenAI API key is not configured")
+    client = AsyncOpenAI(api_key=api_key)
 
     party_instruction = (
         "For each entry, provide: civilian_word (what regular players see) and "
@@ -87,15 +141,22 @@ async def _generate_with_llm(topic: str, locale: str, mode: str, count: int = 1)
     # generate-theme (count=5) → 5s (быстро). count=30 → 20s.
     timeout = min(25.0, 5.0 + count * 0.5)
 
-    response = await asyncio.wait_for(
-        client.chat.completions.create(
-            model=settings.openai_model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.8,
-            max_tokens=max_tokens,
-        ),
-        timeout=timeout,
-    )
+    try:
+        response = await asyncio.wait_for(
+            client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.8,
+                max_tokens=max_tokens,
+            ),
+            timeout=timeout,
+        )
+    except Exception:
+        if ctx:
+            ctx.usage.calls.append(openai_chat_failed_call(model))
+        raise
+    if ctx:
+        ctx.usage.calls.append(openai_chat_call(model, response))
 
     text = response.choices[0].message.content.strip()
     text = re.sub(r"^```json\s*|^```\s*|```$", "", text, flags=re.MULTILINE).strip()
@@ -113,9 +174,19 @@ async def _generate_with_llm(topic: str, locale: str, mode: str, count: int = 1)
 
 async def _check_moderation(text: str) -> bool:
     """Returns True if content is safe."""
-    settings = get_settings()
-    client = AsyncOpenAI(api_key=settings.openai_api_key)
-    result = await client.moderations.create(input=text)
+    ctx = _request_ctx.get()
+    api_key = ctx.api_key if ctx else get_settings().openai_api_key
+    if not api_key:
+        raise RuntimeError("OpenAI API key is not configured")
+    client = AsyncOpenAI(api_key=api_key)
+    try:
+        result = await client.moderations.create(input=text)
+    except Exception:
+        if ctx:
+            ctx.usage.calls.append(openai_moderation_call(ok=False))
+        raise
+    if ctx:
+        ctx.usage.calls.append(openai_moderation_call(ok=True))
     return not result.results[0].flagged
 
 
@@ -139,10 +210,13 @@ async def _fallback_response(
     reason: str,
     tokens_remaining: int | None,
     was_rejected: bool = False,
+    ctx: _RequestCtx | None = None,
 ) -> dict:
     """Собирает curated-fallback ответ (HTTP 200) и пишет лог. Токены не трогает."""
     fallback = await _get_fallback_word(db, locale, mode)
-    await _log(db, device_id, locale, sanitized, mode, was_rejected, True, reason)
+    if ctx:
+        await ctx.usage.flush(db)
+    await _log(db, device_id, locale, sanitized, mode, was_rejected, True, reason, ctx=ctx, tokens_spent=0)
     return {
         "locale": locale,
         "topic": sanitized,
@@ -179,10 +253,10 @@ async def generate_theme(
     # --- Шаг 2: Авторизация — X-Api-Key (dependency) + X-Device-Id UUID (_get_device_id) ---
 
     settings = get_settings()
-    cost = settings.ai_theme_token_cost
 
     user_result = await db.execute(select(User).where(User.device_id == device_id))
     user = user_result.scalar_one_or_none()
+    ctx = _begin(user.id if user else None)
 
     # --- Шаг 3: Premium-gating ---
     # Не premium (включая отсутствующего в БД) → premium_required, tokens_remaining=null,
@@ -190,16 +264,19 @@ async def generate_theme(
     if not _is_premium_active(user):
         return await _fallback_response(
             db, device_id, body.locale, sanitized, body.mode,
-            reason="premium_required", tokens_remaining=None,
+            reason="premium_required", tokens_remaining=None, ctx=ctx,
         )
+
+    cost = await runtime_settings.ai_theme_token_cost(db, settings)
+    daily_limit = await runtime_settings.setting_value(db, "ai_theme_premium_daily_limit", settings)
 
     # С этого момента user гарантированно не None и premium-активен.
     # tokens_remaining для всех premium-путей — int (текущий баланс), кроме успеха (после списания).
     balance = user.tokens
 
     # --- Шаг 4: Rate-limit (анти-абуз потолок premium 50/24h) ---
-    key, limit = await get_ai_theme_limit_key(device_id, True)
-    allowed, rl_limit, remaining, reset_ts = await check_rate_limit(key, limit)
+    key, _ = await get_ai_theme_limit_key(device_id, True)
+    allowed, rl_limit, remaining, reset_ts = await check_rate_limit(key, daily_limit)
 
     response.headers["X-RateLimit-Limit"] = str(rl_limit)
     response.headers["X-RateLimit-Remaining"] = str(remaining)
@@ -208,21 +285,21 @@ async def generate_theme(
     if not allowed:
         return await _fallback_response(
             db, device_id, body.locale, sanitized, body.mode,
-            reason="rate_limit_exceeded", tokens_remaining=balance,
+            reason="rate_limit_exceeded", tokens_remaining=balance, ctx=ctx,
         )
 
     # --- Шаг 5: Blacklist / модерация темы ---
     if _is_blocked(sanitized):
         return await _fallback_response(
             db, device_id, body.locale, sanitized, body.mode,
-            reason="moderation_rejected", tokens_remaining=balance, was_rejected=True,
+            reason="moderation_rejected", tokens_remaining=balance, was_rejected=True, ctx=ctx,
         )
 
     # --- Шаг 6: Проверка баланса (early check; финальная гарантия — conditional decrement) ---
     if balance < cost:
         return await _fallback_response(
             db, device_id, body.locale, sanitized, body.mode,
-            reason="insufficient_tokens", tokens_remaining=balance,
+            reason="insufficient_tokens", tokens_remaining=balance, ctx=ctx,
         )
 
     # --- Шаг 7: Подбор AI-слова-кандидата (pool-cache hit ИЛИ свежая LLM-генерация) ---
@@ -241,6 +318,7 @@ async def generate_theme(
         pick = json.loads(pick_raw)
     else:
         # свежая LLM-генерация
+        await _resolve_upstream(db, ctx)
         try:
             words = await _generate_with_llm(sanitized, body.locale, body.mode, count=5)
         except (asyncio.TimeoutError, Exception) as exc:
@@ -252,8 +330,10 @@ async def generate_theme(
             )
             return await _fallback_response(
                 db, device_id, body.locale, sanitized, body.mode,
-                reason="ai_unavailable", tokens_remaining=balance,
+                reason="ai_unavailable", tokens_remaining=balance, ctx=ctx,
             )
+        # Вызов уже оплачен — фиксируем расход до модерации и списания.
+        await ctx.usage.flush(db)
 
         safe_words = []
         for w in words:
@@ -264,10 +344,12 @@ async def generate_theme(
             if is_safe:
                 safe_words.append(w)
 
+        await ctx.usage.flush(db)
+
         if not safe_words:
             return await _fallback_response(
                 db, device_id, body.locale, sanitized, body.mode,
-                reason="moderation_rejected", tokens_remaining=balance, was_rejected=True,
+                reason="moderation_rejected", tokens_remaining=balance, was_rejected=True, ctx=ctx,
             )
 
         for w in safe_words:
@@ -292,7 +374,7 @@ async def generate_theme(
         current_balance = refreshed.scalar_one_or_none() or 0
         return await _fallback_response(
             db, device_id, body.locale, sanitized, body.mode,
-            reason="insufficient_tokens", tokens_remaining=current_balance,
+            reason="insufficient_tokens", tokens_remaining=current_balance, ctx=ctx,
         )
 
     new_balance = balance - cost
@@ -313,7 +395,10 @@ async def generate_theme(
 
     # --- Шаг 10: Лог (best-effort) + ответ с tokens_remaining ---
     try:
-        await _log(db, device_id, body.locale, sanitized, body.mode, False, False, None)
+        await _log(
+            db, device_id, body.locale, sanitized, body.mode, False, False, None,
+            ctx=ctx, tokens_spent=cost,
+        )
     except Exception:
         logger.warning(
             "AI theme: audit log failed (best-effort) | device_id=%s | topic=%s",
@@ -347,6 +432,8 @@ async def _log(
     was_rejected: bool,
     fallback_used: bool,
     fallback_reason: str | None,
+    ctx: _RequestCtx | None = None,
+    tokens_spent: int | None = None,
 ):
     log = AITopicRequestLog(
         device_id=device_id,
@@ -356,7 +443,12 @@ async def _log(
         was_rejected=was_rejected,
         fallback_used=fallback_used,
         fallback_reason=fallback_reason,
+        tokens_spent=tokens_spent,
     )
+    if ctx:
+        log.id = ctx.log_id
+        log.duration_ms = ctx.duration_ms()
+        log.provider_cost_usd = ctx.usage.cost_usd
     db.add(log)
     await db.commit()
 
@@ -375,6 +467,8 @@ async def generate_words(body: GenerateWordsRequest, db: AsyncSession = Depends(
         raise HTTPException(status_code=400, detail="topic cannot be empty")
 
     sanitized = _sanitize(body.topic)
+    ctx = _begin()
+    await _resolve_upstream(db, ctx)
 
     try:
         words = await _generate_with_llm(sanitized, body.locale, body.mode, count=body.count)
@@ -384,8 +478,10 @@ async def generate_words(body: GenerateWordsRequest, db: AsyncSession = Depends(
             sanitized, body.locale, body.count, type(exc).__name__, exc,
             exc_info=True,
         )
-        await _log(db, uuid.UUID(int=0), body.locale, sanitized, body.mode, False, True, "ai_unavailable")
+        await ctx.usage.flush(db)
+        await _log(db, uuid.UUID(int=0), body.locale, sanitized, body.mode, False, True, "ai_unavailable", ctx=ctx)
         raise HTTPException(status_code=503, detail="LLM unavailable")
+    await ctx.usage.flush(db)
 
     safe_words = []
     unsafe_count = 0
@@ -415,7 +511,8 @@ async def generate_words(body: GenerateWordsRequest, db: AsyncSession = Depends(
             pass
 
     was_rejected = unsafe_count > 0 and len(safe_words) == 0
-    await _log(db, uuid.UUID(int=0), body.locale, sanitized, body.mode, was_rejected, False, None)
+    await ctx.usage.flush(db)
+    await _log(db, uuid.UUID(int=0), body.locale, sanitized, body.mode, was_rejected, False, None, ctx=ctx)
 
     return {
         "locale": body.locale,

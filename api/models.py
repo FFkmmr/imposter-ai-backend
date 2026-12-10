@@ -1,7 +1,9 @@
 import uuid
 from datetime import datetime, timezone
+from datetime import date
+from decimal import Decimal
 from sqlalchemy import (
-    String, Boolean, Integer, DateTime, Text, ForeignKey, JSON, Enum as SAEnum
+    String, Boolean, Integer, DateTime, Date, Numeric, Text, ForeignKey, JSON, Enum as SAEnum
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -73,6 +75,12 @@ class ProcessedWebhookEvent(Base):
     customer_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
     tokens_granted: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    # NULL у строк до миграции 0003 = «не измерено» (не ноль).
+    user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
+    vendor_product_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    price_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 4), nullable=True)
+    price_local: Mapped[Decimal | None] = mapped_column(Numeric(14, 4), nullable=True)
+    currency: Mapped[str | None] = mapped_column(String(8), nullable=True)
 
 
 class AITopicRequestLog(Base):
@@ -87,3 +95,80 @@ class AITopicRequestLog(Base):
     fallback_used: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     fallback_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+    # NULL у строк до миграции 0003 = «не измерено» (не ноль).
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    tokens_spent: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    provider_cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(18, 8), nullable=True)
+
+
+class ProviderUsage(Base):
+    """Один вызов платного апстрима. cost_usd/total_tokens NULL = «не измерено».
+    operation='historic' — маркер дня с вызовами до начала учёта (миграция 0003)."""
+
+    __tablename__ = "provider_usage"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    usage_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    operation: Mapped[str] = mapped_column(String(64), nullable=False)
+    model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="ok")
+    token_metered: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cached_input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(18, 8), nullable=True)
+    request_log_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
+
+
+class Product(Base):
+    """Продукт каталога, заведённый/изменённый через CRM. Строка с product_id из env
+    (SUBSCRIPTION_PRODUCT_*) — переопределение его гранта."""
+
+    __tablename__ = "crm_products"
+
+    product_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    purchase_kind: Mapped[str] = mapped_column(String(32), nullable=False, default="subscription")
+    tokens: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class CrmOverride(Base):
+    """Переопределения настроек и тарифов из CRM поверх .env (resource: setting | tariff)."""
+
+    __tablename__ = "crm_overrides"
+
+    resource: Mapped[str] = mapped_column(String(16), primary_key=True)
+    item_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    value: Mapped[dict] = mapped_column(JSON, nullable=False)
+    actor: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class CrmCredential(Base):
+    """Секрет, записанный из CRM: Fernet-шифротекст поверх значения .env."""
+
+    __tablename__ = "crm_credentials"
+
+    credential_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    value_enc: Mapped[str] = mapped_column(Text, nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class AdminGrant(Base):
+    """Ledger ручных выдач подписки из CRM; grant_id — ключ идемпотентности."""
+
+    __tablename__ = "admin_subscription_grants"
+
+    grant_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
+    product_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    expires_in_days: Mapped[int] = mapped_column(Integer, nullable=False)
+    tokens_granted: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
