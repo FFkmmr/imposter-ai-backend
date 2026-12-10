@@ -19,6 +19,38 @@ def admin_headers() -> dict:
     return {"X-Admin-Api-Key": ADMIN_KEY}
 
 
+def crm_headers() -> dict:
+    return {"X-Admin-Key": ADMIN_KEY, "X-Admin-Actor": "crm:test"}
+
+
+WEBHOOK_SECRET = "test-webhook-secret"
+
+
+async def adapty_event(
+    client: AsyncClient,
+    device_id: str,
+    *,
+    event_type: str = "subscription_started",
+    product_id: str | None = None,
+    **properties,
+) -> dict:
+    """Шлёт событие Adapty; секрет вебхука должен быть выставлен в WEBHOOK_SECRET."""
+    if product_id is not None:
+        properties["vendor_product_id"] = product_id
+    resp = await client.post(
+        "/v1/billing/adapty/webhook",
+        headers={"Authorization": f"Bearer {WEBHOOK_SECRET}"},
+        json={
+            "event_id": str(uuid.uuid4()),
+            "event_type": event_type,
+            "customer_user_id": device_id,
+            "event_properties": properties,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
 async def create_user(client: AsyncClient, device_id: str | None = None) -> dict:
     did = device_id or str(uuid.uuid4())
     resp = await client.post("/v1/users", json={"device_id": did})
