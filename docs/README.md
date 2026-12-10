@@ -9,6 +9,7 @@
 | [backend_spec.md](backend_spec.md) | Backend-спецификация: сущности, Party Mode, AI-генерация, premium/paywall, категории, rate limiting, эндпоинты, NFR, клиентский флоу. |
 | [openapi.yaml](openapi.yaml) | OpenAPI 3.0.3 контракт всех HTTP-эндпоинтов + схемы. |
 | [seed_words.json](seed_words.json) | Источник истины для seed-контента (категории + слова). Монтируется в Docker как `/app/seed_words.json`. |
+| [crm-admin-api.md](crm-admin-api.md) | CRM Admin API для Broad CRM (`/v1/admin`, `X-Admin-Key`): пользователи, продукты, тариф, настройки, креденшлы, учёт расходов OpenAI. |
 | [07-deployment.md](07-deployment.md) | Прод-развёртывание: топология за общим Traefik, prod-compose, сети, домен/TLS, CI/CD, генерация ключей, runbook первичного деплоя/обновления, rollback. |
 | [adr/INDEX.md](adr/INDEX.md) | Реестр архитектурных решений (ADR). |
 | [100-known-tech-debt.md](100-known-tech-debt.md) | Реестр известного технического долга (`TD-NNN`). |
