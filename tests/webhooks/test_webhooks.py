@@ -814,3 +814,83 @@ class TestQBill2ExpiresPreservation:
         # expires_at не трогается при деактивации.
         assert user.premium_expires_at is not None
         assert user.premium_expires_at.year == 2099
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Documented Adapty payload (https://adapty.io/docs/webhook-event-types-and-fields):
+# no top-level event_id/id; the dedup ID is event_properties.profile_event_id, the expiry
+# is event_properties.subscription_expires_at, prices/currency/product are in event_properties.
+# ─────────────────────────────────────────────────────────────────────────────
+def documented_payload(device_id: str, *, profile_event_id: str, event_type: str = "subscription_started") -> dict:
+    return {
+        "profile_id": str(uuid.uuid4()),
+        "customer_user_id": device_id,
+        "event_type": event_type,
+        "event_datetime": "2026-12-11T10:00:00.000000+0000",
+        "event_api_version": 1,
+        "event_properties": {
+            "profile_event_id": profile_event_id,
+            "store": "app_store",
+            "vendor_product_id": PRODUCT_WEEKLY,
+            "transaction_id": "2000000000000001",
+            "original_transaction_id": "2000000000000001",
+            "subscription_expires_at": "2099-07-15T10:00:00.000000+0000",
+            "price_usd": 4.99,
+            "price_local": 449.0,
+            "proceeds_usd": 4.24,
+            "currency": "RUB",
+        },
+    }
+
+
+class TestDocumentedPayload:
+    async def test_profile_event_id_is_the_event_id_and_fields_are_read(
+        self, client: AsyncClient, db_session: AsyncSession
+    ):
+        did = str(uuid.uuid4())
+        await create_user(client, did)
+        payload = documented_payload(did, profile_event_id="d1f3c0de-0000-4000-8000-000000000001")
+        with override_settings():
+            resp = await client.post(WEBHOOK_URL, headers=auth_headers(), json=payload)
+            again = await client.post(WEBHOOK_URL, headers=auth_headers(), json=payload)
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "applied"
+        assert resp.json()["tokens_granted"] == TOKENS_WEEKLY
+        assert again.json() == {"status": "duplicate"}
+
+        user = await _get_user(db_session, did)
+        assert user.tokens == TOKENS_WEEKLY and user.is_premium is True
+        assert user.premium_expires_at is not None
+        assert (user.premium_expires_at.year, user.premium_expires_at.month, user.premium_expires_at.day) == (2099, 7, 15)
+
+        ledger = (await db_session.execute(select(ProcessedWebhookEvent).where(
+            ProcessedWebhookEvent.event_id == "d1f3c0de-0000-4000-8000-000000000001"
+        ))).scalar_one()
+        assert ledger.vendor_product_id == PRODUCT_WEEKLY
+        assert (float(ledger.price_usd), float(ledger.price_local), ledger.currency) == (4.99, 449.0, "RUB")
+
+    async def test_top_level_event_id_still_wins(self, client: AsyncClient, db_session: AsyncSession):
+        did = str(uuid.uuid4())
+        await create_user(client, did)
+        payload = documented_payload(did, profile_event_id="pe-ignored")
+        payload["event_id"] = "legacy-top-level"
+        with override_settings():
+            resp = await client.post(WEBHOOK_URL, headers=auth_headers(), json=payload)
+        assert resp.json()["status"] == "applied"
+        ids = set((await db_session.execute(select(ProcessedWebhookEvent.event_id))).scalars())
+        assert "legacy-top-level" in ids and "pe-ignored" not in ids
+
+    async def test_existing_expires_at_still_preferred(self, client: AsyncClient, db_session: AsyncSession):
+        did = str(uuid.uuid4())
+        await create_user(client, did)
+        payload = documented_payload(did, profile_event_id="pe-exp")
+        payload["event_properties"]["expires_at"] = "2098-01-01T00:00:00Z"
+        with override_settings():
+            await client.post(WEBHOOK_URL, headers=auth_headers(), json=payload)
+        assert (await _get_user(db_session, did)).premium_expires_at.year == 2098
+
+    async def test_no_event_id_anywhere_is_still_ignored(self, client: AsyncClient):
+        payload = documented_payload(str(uuid.uuid4()), profile_event_id="")
+        with override_settings():
+            resp = await client.post(WEBHOOK_URL, headers=auth_headers(), json=payload)
+        assert resp.json() == {"status": "ignored", "reason": "missing_event_id"}

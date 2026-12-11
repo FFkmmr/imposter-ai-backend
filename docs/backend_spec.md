@@ -116,7 +116,7 @@ Ledger обработанных webhook-событий Adapty — обеспеч
 
 ```
 ProcessedWebhookEvent {
-  event_id: string          // PK / unique — event_id из payload Adapty (или payload.id)
+  event_id: string          // PK / unique — event_id из payload Adapty (или payload.id, или event_properties.profile_event_id)
   event_type: string        // тип события на момент обработки
   customer_user_id: string  // = User.device_id (UUID как строка), для аудита
   tokens_granted: int       // сколько токенов начислено этим событием (0 для cancelled/expired)
@@ -319,11 +319,11 @@ LocalizationContent {
 
 | Поле | Источник (по приоритету) |
 |---|---|
-| `event_id` | `payload.event_id` → `payload.id` |
+| `event_id` | `payload.event_id` → `payload.id` → `payload.event_properties.profile_event_id` (документированный Adapty ID дедупликации) |
 | `event_type` | `payload.event_type` (приводится к **lowercase**) |
 | `customer_user_id` | `payload.customer_user_id` → `payload.profile.customer_user_id` → `payload.user_id` |
 | `vendor_product_id` | `payload.event_properties.vendor_product_id` → `payload.event_properties.product_id` → `payload.vendor_product_id` → `payload.product_id` |
-| `expires_at` (опц., ISO 8601) | `payload.event_properties.expires_at` → `payload.profile.expires_at` |
+| `expires_at` (опц., ISO 8601) | `payload.event_properties.expires_at` → `payload.profile.expires_at` → `payload.event_properties.subscription_expires_at` (документированное поле подписочных событий Adapty) |
 
 `customer_user_id` совпадает с идентификатором пользователя приложения — `User.device_id` (UUID). На клиенте это `X-Device-Id` (Apple `identifierForVendor`), он же передаётся в `Adapty.identify(...)`.
 

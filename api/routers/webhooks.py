@@ -86,10 +86,26 @@ def _extract_vendor_product_id(payload: dict) -> Any:
     )
 
 
+def _extract_event_id(payload: dict) -> Any:
+    """ID события для идемпотентности.
+
+    В документированном payload Adapty верхнеуровневых ``event_id``/``id`` нет; уникальный
+    ID — ``event_properties.profile_event_id`` («Unique event ID that can be used for
+    deduplication», https://adapty.io/docs/webhook-event-types-and-fields). Прежние поля
+    читаются первыми, чтобы ключ ledger у уже приходивших событий не изменился.
+    """
+    props = _as_dict(payload.get("event_properties"))
+    return _first_nonempty(payload.get("event_id"), payload.get("id"), props.get("profile_event_id"))
+
+
 def _extract_expires_at(payload: dict) -> datetime | None:
+    # Документированное поле подписочных событий — event_properties.subscription_expires_at
+    # («The expiration date of the subscription»); expires_at есть у access_level_updated.
     props = _as_dict(payload.get("event_properties"))
     profile = _as_dict(payload.get("profile"))
-    raw = _first_nonempty(props.get("expires_at"), profile.get("expires_at"))
+    raw = _first_nonempty(
+        props.get("expires_at"), profile.get("expires_at"), props.get("subscription_expires_at")
+    )
     if not isinstance(raw, str):
         return None
     try:
@@ -147,7 +163,7 @@ async def adapty_webhook(
     if not isinstance(payload, dict):
         return {"status": "ignored", "reason": "not_an_object"}
 
-    event_id = _first_nonempty(payload.get("event_id"), payload.get("id"))
+    event_id = _extract_event_id(payload)
     if not event_id:
         return {"status": "ignored", "reason": "missing_event_id"}
     event_id = str(event_id)
