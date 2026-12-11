@@ -3,6 +3,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import openai
 import pytest
 from cryptography.fernet import Fernet
 
@@ -37,13 +38,20 @@ def fake_openai():
     seen = SimpleNamespace(api_keys=[], models=[], fail_chat=None, moderations=0)
 
     class FakeOpenAI:
-        def __init__(self, *, api_key):
+        def __init__(self, *, api_key, http_client=None):
             seen.api_keys.append(api_key)
+            self.hooks = getattr(http_client, "event_hooks", {"request": [], "response": []})
             self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._chat))
             self.moderations = SimpleNamespace(create=self._moderate)
 
         async def _chat(self, *, model, **kwargs):
             seen.models.append(model)
+            # Как настоящий httpx: попытка отправлена; HTTP-ответ есть только у APIStatusError.
+            for hook in self.hooks["request"]:
+                await hook(None)
+            if seen.fail_chat is None or isinstance(seen.fail_chat, openai.APIStatusError):
+                for hook in self.hooks["response"]:
+                    await hook(None)
             if seen.fail_chat is not None:
                 raise seen.fail_chat
             return SimpleNamespace(

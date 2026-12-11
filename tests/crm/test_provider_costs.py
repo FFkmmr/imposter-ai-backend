@@ -4,6 +4,7 @@ tests/crm — учёт расходов на OpenAI и GET /v1/admin/costs/daily
 Covers:
   - цена вызова по usage (обычные/кешированные входные, выходные токены), снапшот → алиас
   - неизвестная модель, нестандартный service_tier, вызов без ответа → «не измерено» (null)
+  - вызов, отклонённый HTTP-ошибкой (4xx/5xx) на каждой попытке SDK → измеренный 0
   - каждый вызов апстрима сохраняется: chat + модерация, в т.ч. при провале генерации
   - дневной агрегат: null не схлопывается в 0, исторический маркер, порядок, период
 """
@@ -13,6 +14,9 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
+import httpx
+import openai
+import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,7 +26,9 @@ from helpers import admin_headers, api_headers, create_premium_user, crm_headers
 from models import ProviderUsage
 from provider_costs import (
     OPENAI_PRICES_PER_MILLION_TOKENS,
+    HttpAttempts,
     openai_chat_call,
+    openai_chat_failed_call,
     openai_cost_usd,
 )
 
@@ -87,6 +93,95 @@ class TestPrices:
     def test_response_without_usage_is_unmeasured(self):
         call = openai_chat_call("gpt-4o", SimpleNamespace(model="gpt-4o", usage=None))
         assert call.cost_usd is None and call.total_tokens is None
+
+
+CHAT_URL = "https://api.openai.com/v1/chat/completions"
+
+
+def _status_error(status: int) -> openai.APIStatusError:
+    response = httpx.Response(status, request=httpx.Request("POST", CHAT_URL))
+    return openai.APIStatusError("rejected", response=response, body=None)
+
+
+async def _sdk_chat_failure(max_retries: int) -> tuple[BaseException, HttpAttempts]:
+    """Настоящий AsyncOpenAI с теми же hooks, что в routers.ai; ответы — из httpx_mock."""
+    attempts = HttpAttempts()
+    client = openai.AsyncOpenAI(
+        api_key="sk-test",
+        max_retries=max_retries,
+        http_client=openai.DefaultAsyncHttpxClient(
+            event_hooks={"request": [attempts.on_request], "response": [attempts.on_response]}
+        ),
+    )
+    with pytest.raises(Exception) as failure:
+        await client.chat.completions.create(model="gpt-4.1-mini", messages=[{"role": "user", "content": "x"}])
+    return failure.value, attempts
+
+
+class TestRejectedCalls:
+    @pytest.mark.parametrize("status", [400, 401, 429, 500, 503])
+    async def test_http_error_response_is_a_measured_zero(self, httpx_mock, status):
+        httpx_mock.add_response(url=CHAT_URL, status_code=status, json={"error": {"message": "no"}})
+        error, attempts = await _sdk_chat_failure(max_retries=0)
+        assert isinstance(error, openai.APIStatusError) and (attempts.sent, attempts.answered) == (1, 1)
+        call = openai_chat_failed_call("gpt-4.1-mini", error, attempts)
+        assert call.cost_usd == Decimal("0") and call.cost_usd is not None
+        assert (call.status, call.total_tokens) == ("error", 0)
+
+    async def test_rejected_on_every_sdk_retry_is_a_measured_zero(self, httpx_mock):
+        for _ in range(3):
+            httpx_mock.add_response(url=CHAT_URL, status_code=429, headers={"retry-after-ms": "1"}, json={})
+        error, attempts = await _sdk_chat_failure(max_retries=2)
+        assert (attempts.sent, attempts.answered) == (3, 3)
+        assert openai_chat_failed_call("gpt-4.1-mini", error, attempts).cost_usd == 0
+
+    async def test_timeout_is_unmeasured(self, httpx_mock):
+        httpx_mock.add_exception(httpx.ReadTimeout("slow"), url=CHAT_URL)
+        error, attempts = await _sdk_chat_failure(max_retries=0)
+        assert isinstance(error, openai.APITimeoutError)
+        call = openai_chat_failed_call("gpt-4.1-mini", error, attempts)
+        assert call.cost_usd is None and call.total_tokens is None
+
+    async def test_rejection_after_an_unanswered_retry_is_unmeasured(self, httpx_mock):
+        httpx_mock.add_exception(httpx.ReadTimeout("slow"), url=CHAT_URL)
+        httpx_mock.add_response(url=CHAT_URL, status_code=500, headers={"retry-after-ms": "1"}, json={})
+        error, attempts = await _sdk_chat_failure(max_retries=1)
+        assert isinstance(error, openai.APIStatusError) and (attempts.sent, attempts.answered) == (2, 1)
+        assert openai_chat_failed_call("gpt-4.1-mini", error, attempts).cost_usd is None
+
+    def test_without_attempt_counts_or_a_status_error_stays_unmeasured(self):
+        assert openai_chat_failed_call("gpt-4.1-mini", _status_error(429)).cost_usd is None
+        assert openai_chat_failed_call("gpt-4.1-mini", asyncio.TimeoutError(), HttpAttempts(1, 0)).cost_usd is None
+        assert openai_chat_failed_call("gpt-4.1-mini").cost_usd is None
+
+    async def test_day_of_only_rejected_calls_stays_measured(
+        self, client: AsyncClient, db_session: AsyncSession, fake_openai
+    ):
+        _, device_id = await create_premium_user(db_session, tokens=5)
+        for topic, status in (("one", 429), ("two", 500)):
+            fake_openai.fail_chat = _status_error(status)
+            resp = await client.post("/v1/ai/generate-theme", headers=api_headers(device_id), json={"topic": topic})
+            assert resp.json()["fallback_reason"] == "ai_unavailable"
+
+        rows = await _usage(db_session)
+        assert rows and all(row.status == "error" and row.cost_usd == 0 for row in rows)
+        day = (await _daily(client))["items"][0]
+        assert (day["spend_usd"], day["requests"], day["tokens"]) == (0.0, len(rows), 0.0)
+
+        user_id = (await client.get(P + "/users", params={"search": device_id}, headers=H)).json()["items"][0]["id"]
+        history = (await client.get(f"{P}/users/{user_id}/requests", headers=H)).json()["items"]
+        assert {(item["status"], item["provider_cost_usd"]) for item in history} == {("error", 0.0)}
+
+    async def test_timeout_next_to_a_rejected_call_leaves_the_day_unmeasured(
+        self, client: AsyncClient, db_session: AsyncSession, fake_openai
+    ):
+        _, device_id = await create_premium_user(db_session, tokens=5)
+        fake_openai.fail_chat = _status_error(429)
+        await client.post("/v1/ai/generate-theme", headers=api_headers(device_id), json={"topic": "one"})
+        fake_openai.fail_chat = asyncio.TimeoutError()
+        await client.post("/v1/ai/generate-theme", headers=api_headers(device_id), json={"topic": "two"})
+        assert sorted(row.cost_usd is None for row in await _usage(db_session)) == [False, True]
+        assert (await _daily(client))["items"][0]["spend_usd"] is None
 
 
 class TestRecording:

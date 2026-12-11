@@ -7,6 +7,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
+import openai
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -133,9 +134,56 @@ def openai_chat_call(requested_model: str, response: Any) -> ProviderCall:
     )
 
 
-def openai_chat_failed_call(requested_model: str) -> ProviderCall:
-    """Вызов без ответа (таймаут/ошибка): usage не получен, а бесплатность таких
-    запросов OpenAI не документирует — стоимость остаётся «не измерена»."""
+@dataclass
+class HttpAttempts:
+    """Считает HTTP-попытки одного вызова SDK (вместе с его внутренними повторами).
+
+    Подключается к httpx-клиенту как event hooks: ``request`` — попытка отправлена,
+    ``response`` — на неё пришёл HTTP-ответ.
+    """
+
+    sent: int = 0
+    answered: int = 0
+
+    async def on_request(self, request: Any) -> None:
+        self.sent += 1
+
+    async def on_response(self, response: Any) -> None:
+        self.answered += 1
+
+    @property
+    def every_attempt_answered(self) -> bool:
+        return self.sent > 0 and self.answered == self.sent
+
+
+def openai_chat_failed_call(
+    requested_model: str, error: BaseException | None = None, attempts: HttpAttempts | None = None
+) -> ProviderCall:
+    """Неуспешный вызов chat.completions.
+
+    Решение владельца от 2026-12-11: если OpenAI отклонил вызов HTTP-статусом ошибки
+    (4xx/5xx, включая 429) и ответ пришёл на каждую попытку SDK, вызов стоит измеренные
+    $0. Если ответа не было хотя бы на одну попытку (таймаут, обрыв соединения), usage не
+    получен и стоимость остаётся «не измерена» (None).
+    """
+    rejected = (
+        isinstance(error, openai.APIStatusError)
+        and 400 <= error.status_code < 600
+        and attempts is not None
+        and attempts.every_attempt_answered
+    )
+    if rejected:
+        return ProviderCall(
+            provider=OPENAI_PROVIDER,
+            operation=OP_CHAT,
+            model=requested_model,
+            status="error",
+            input_tokens=0,
+            cached_input_tokens=0,
+            output_tokens=0,
+            total_tokens=0,
+            cost_usd=Decimal("0"),
+        )
     return ProviderCall(
         provider=OPENAI_PROVIDER, operation=OP_CHAT, model=requested_model, status="error"
     )

@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update
 from pydantic import BaseModel, Field
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 from database import get_db
 from models import User, WordPack, Category, AITopicRequestLog
 from auth import require_api_key, require_admin_api_key
@@ -22,6 +22,7 @@ from config import get_settings
 import credentials
 import runtime_settings
 from provider_costs import (
+    HttpAttempts,
     UsageRecorder,
     openai_chat_call,
     openai_chat_failed_call,
@@ -113,7 +114,15 @@ async def _generate_with_llm(topic: str, locale: str, mode: str, count: int = 1)
     model = ctx.model if ctx else settings.openai_model
     if not api_key:
         raise RuntimeError("OpenAI API key is not configured")
-    client = AsyncOpenAI(api_key=api_key)
+    # Каждая HTTP-попытка SDK (включая его повторы) видна учёту расходов: отклонённый
+    # HTTP-ошибкой вызов стоит $0, только если ответ пришёл на все попытки.
+    attempts = HttpAttempts()
+    client = AsyncOpenAI(
+        api_key=api_key,
+        http_client=DefaultAsyncHttpxClient(
+            event_hooks={"request": [attempts.on_request], "response": [attempts.on_response]}
+        ),
+    )
 
     party_instruction = (
         "For each entry, provide: civilian_word (what regular players see) and "
@@ -151,9 +160,9 @@ async def _generate_with_llm(topic: str, locale: str, mode: str, count: int = 1)
             ),
             timeout=timeout,
         )
-    except Exception:
+    except Exception as exc:
         if ctx:
-            ctx.usage.calls.append(openai_chat_failed_call(model))
+            ctx.usage.calls.append(openai_chat_failed_call(model, exc, attempts))
         raise
     if ctx:
         ctx.usage.calls.append(openai_chat_call(model, response))
