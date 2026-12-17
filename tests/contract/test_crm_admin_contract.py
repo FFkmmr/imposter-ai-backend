@@ -242,10 +242,13 @@ async def test_credentials(client: AsyncClient):
     raw = await get(client, "/credentials")
     assert set(raw) == {"items"}
     items = crm_credentials.credential_items(raw)
-    assert [item["credential_id"] for item in items] == ["openai.api_key"]
-    assert set(items[0]) == transit | {"constraints"}
+    assert [item["credential_id"] for item in items] == ["openai.api_key", "cloudpayments.api_token"]
+    assert all(set(item) == transit | {"constraints"} for item in items)
     assert items[0]["source"] == "env" and items[0]["configured"] is True
-    crm_credential_item(items[0])
+    # CloudPayments без CLOUDPAYMENTS_API_TOKEN — объявлен, но не задан.
+    assert items[1]["source"] == "unset" and items[1]["configured"] is False
+    for item in items:
+        crm_credential_item(item)
 
     # CRM пишет значение и подтверждает его только по отпечатку.
     value = "sk-contract-" + uuid.uuid4().hex

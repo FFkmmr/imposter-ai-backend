@@ -172,3 +172,18 @@ class AdminGrant(Base):
     expires_in_days: Mapped[int] = mapped_column(Integer, nullable=False)
     tokens_granted: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class CloudPaymentsCheckout(Base):
+    """Выданная агрегатором BroadApps ссылка на оплату. provider_payment_id — платёж агрегатора,
+    к которому опрос статуса привязал ссылку (id ссылки и id платежа могут различаться).
+    Сами оплаты журналируются в processed_webhook_events (event_id ``cp-txn:{payment_id}``)."""
+
+    __tablename__ = "cloudpayments_checkouts"
+
+    payment_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
+    product_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    provider_payment_id: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

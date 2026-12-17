@@ -1,5 +1,7 @@
-from pydantic_settings import BaseSettings
+import json
 from functools import lru_cache
+
+from pydantic_settings import BaseSettings
 
 
 class Settings(BaseSettings):
@@ -42,6 +44,22 @@ class Settings(BaseSettings):
     # Пусто → запись секретов из CRM недоступна, читается значение .env.
     credentials_encryption_key: str = ""
 
+    # === CloudPayments через агрегатор BroadApps (как в Chat Bot) ===
+    # app id и токен — значения .env под настройкой CRM `cloudpayments.app_id` и креденшлом
+    # `cloudpayments.api_token`; пустое любое из двух выключает оплату картой.
+    cloudpayments_api_base: str = "https://pay.broadapps.dev/api/v1"
+    cloudpayments_app_id: str = ""
+    cloudpayments_api_token: str = ""
+    # Статусы платежа агрегатора, означающие «оплачено» (через запятую).
+    cloudpayments_paid_statuses: str = "succeeded"
+    # Подтверждённый платёж старше окна не начисляется (без архива при первом колбэке).
+    cloudpayments_payment_freshness_hours: int = 72
+    cloudpayments_webhook_rate_limit_per_ip: int = 120
+    # JSON: код продукта агрегатора → токены, для кодов вне каталога продуктов.
+    cloudpayments_product_tokens: str = "{}"
+    # Токены подписки, чей код нет ни в каталоге, ни в карте выше.
+    cloudpayments_subscription_tokens_grant: int = 100
+
     debug: bool = False
     log_level: str = "INFO"
 
@@ -58,6 +76,25 @@ class Settings(BaseSettings):
             f"postgresql+psycopg2://{self.postgres_user}:{self.postgres_password}"
             f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
         )
+
+    def cloudpayments_paid_status_set(self) -> frozenset[str]:
+        """Статусы «оплачено»; пусто → ``succeeded``."""
+        statuses = {item.strip().lower() for item in self.cloudpayments_paid_statuses.split(",") if item.strip()}
+        return frozenset(statuses or {"succeeded"})
+
+    def cloudpayments_product_token_map(self) -> dict[str, int]:
+        """Валидные записи ``CLOUDPAYMENTS_PRODUCT_TOKENS`` (ключи в нижнем регистре); битый JSON — пусто."""
+        try:
+            parsed = json.loads(self.cloudpayments_product_tokens or "{}")
+        except ValueError:
+            return {}
+        if not isinstance(parsed, dict):
+            return {}
+        return {
+            code.strip().lower(): tokens
+            for code, tokens in parsed.items()
+            if isinstance(code, str) and code.strip() and type(tokens) is int and tokens > 0
+        }
 
     class Config:
         env_file = ".env"

@@ -18,6 +18,7 @@ from models import CrmCredential
 from runtime_settings import BadRequestError, as_utc
 
 OPENAI_API_KEY = "openai.api_key"
+CLOUDPAYMENTS_API_TOKEN = "cloudpayments.api_token"
 MAX_LENGTH = 4096
 FINGERPRINT_LENGTH = 12
 
@@ -42,6 +43,14 @@ DECLARED: tuple[CredentialSpec, ...] = (
         "openai_api_key",
         "Провайдер",
         "Ключ API для генерации слов и модерации (OPENAI_API_KEY).",
+    ),
+    CredentialSpec(
+        CLOUDPAYMENTS_API_TOKEN,
+        "API KEY CloudPayments",
+        "cloudpayments_api_token",
+        "CloudPayments",
+        "Bearer-токен приложения в платёжном агрегаторе BroadApps: ссылки на оплату картой, сверка "
+        "платежей и отмена подписок (CLOUDPAYMENTS_API_TOKEN). Пустое значение выключает оплату картой.",
     ),
 )
 _SPEC_BY_ID = {spec.credential_id: spec for spec in DECLARED}

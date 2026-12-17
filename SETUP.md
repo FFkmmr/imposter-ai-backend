@@ -111,3 +111,4 @@ curl -X POST http://localhost:8000/v1/ai/generate-theme \
 | `JWT_PRIVATE_KEY_PATH` | Путь к RSA private key |
 | `JWT_PUBLIC_KEY_PATH` | Путь к RSA public key |
 | `ADAPTY_WEBHOOK_SECRET` | Пусто = webhook принимает всё (dev mode) |
+| `CLOUDPAYMENTS_*` | Оплата картой через агрегатор BroadApps (см. `.env.example`); пустые `CLOUDPAYMENTS_APP_ID`/`CLOUDPAYMENTS_API_TOKEN` = выключено |

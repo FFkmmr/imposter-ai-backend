@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import catalog
+import cloudpayments
 import credentials
 import provider_costs
 import runtime_settings
@@ -33,6 +34,10 @@ router = APIRouter(
 
 TOKENS_ADJUST_MAX = 1_000_000_000
 INT32_MAX = 2_147_483_647
+# Оплаты пользователя: покупки Adapty и подтверждённые платежи CloudPayments (RUB, без USD-цены).
+PAYMENT_EVENTS = frozenset(PREMIUM_ACTIVATION_EVENTS | cloudpayments.PAYMENT_EVENTS)
+# Продукт, задающий план: подписки, но не пакеты токенов.
+_PLAN_EVENTS = frozenset(PREMIUM_ACTIVATION_EVENTS | {cloudpayments.EVENT_SUBSCRIPTION})
 _PAYMENT_TITLES = {
     "subscription_started": "Subscription started",
     "subscription_renewed": "Subscription renewed",
@@ -90,14 +95,14 @@ def _payments_subquery():
             func.count().label("payments"),
             func.sum(case((events.event_type == "subscription_renewed", 1), else_=0)).label("renewals"),
         )
-        .where(events.event_type.in_(PREMIUM_ACTIVATION_EVENTS), events.user_id.is_not(None))
+        .where(events.event_type.in_(PAYMENT_EVENTS), events.user_id.is_not(None))
         .group_by(events.user_id)
         .subquery()
     )
 
 
 async def _plan_ids(db: AsyncSession, user_ids: list[uuid.UUID]) -> dict[uuid.UUID, str]:
-    """Последний известный продукт пользователя: покупка через Adapty или выдача из CRM."""
+    """Последний известный продукт пользователя: покупка через Adapty или CloudPayments, выдача из CRM."""
     if not user_ids:
         return {}
     latest: dict[uuid.UUID, tuple[datetime, str]] = {}
@@ -108,7 +113,7 @@ async def _plan_ids(db: AsyncSession, user_ids: list[uuid.UUID]) -> dict[uuid.UU
             ProcessedWebhookEvent.vendor_product_id,
         ).where(
             ProcessedWebhookEvent.user_id.in_(user_ids),
-            ProcessedWebhookEvent.event_type.in_(PREMIUM_ACTIVATION_EVENTS),
+            ProcessedWebhookEvent.event_type.in_(_PLAN_EVENTS),
             ProcessedWebhookEvent.vendor_product_id.is_not(None),
         )
     )
@@ -194,13 +199,27 @@ async def list_users(
 async def get_user(user_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     user = await _user_or_404(db, user_id)
     events = ProcessedWebhookEvent
-    paid = (events.user_id == user.id, events.event_type.in_(PREMIUM_ACTIVATION_EVENTS))
-    payments, priced, income, last_payment_at = (
+    paid = (events.user_id == user.id, events.event_type.in_(PAYMENT_EVENTS))
+    adapty = events.event_type.in_(PREMIUM_ACTIVATION_EVENTS)
+    payments, store_payments, priced, income, last_payment_at = (
         await db.execute(
-            select(func.count(), func.count(events.price_usd), func.sum(events.price_usd), func.max(events.created_at))
-            .where(*paid)
+            select(
+                func.count(),
+                func.sum(case((adapty, 1), else_=0)),
+                func.count(events.price_usd),
+                func.sum(events.price_usd),
+                func.max(events.created_at),
+            ).where(*paid)
         )
     ).one()
+    last_event_type = (
+        await db.scalar(
+            select(events.event_type).where(*paid)
+            .order_by(events.created_at.desc(), events.event_id.desc()).limit(1)
+        )
+        if payments
+        else None
+    )
     logs = AITopicRequestLog
     requests, costed, api_cost = (
         await db.execute(
@@ -210,8 +229,9 @@ async def get_user(user_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     ).one()
 
     # Экономика отдаётся только когда измерена целиком; иначе null, а не заниженная сумма.
+    # Платежи CloudPayments в RUB в USD-выручку не входят и её полноту не портят.
     revenue = None
-    if payments == priced and requests == costed:
+    if int(store_payments or 0) == priced and requests == costed:
         api_cost_usd = float(api_cost or 0)
         revenue = {
             "income_usd": float(income or 0),
@@ -233,7 +253,11 @@ async def get_user(user_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
             "active": _subscription_active(user),
             "expires_at": as_utc(user.premium_expires_at),
             "last_payment_at": as_utc(last_payment_at),
-            "last_payment_method": "adapty" if payments else None,
+            "last_payment_method": (
+                None if last_event_type is None
+                else "cloudpayments" if last_event_type in cloudpayments.PAYMENT_EVENTS
+                else "adapty"
+            ),
         },
         "revenue": revenue,
         "media_stats": None,
@@ -246,7 +270,7 @@ async def list_user_payments(
 ):
     user = await _user_or_404(db, user_id)
     events = ProcessedWebhookEvent
-    conditions = (events.user_id == user.id, events.event_type.in_(PREMIUM_ACTIVATION_EVENTS))
+    conditions = (events.user_id == user.id, events.event_type.in_(PAYMENT_EVENTS))
     total = int(await db.scalar(select(func.count()).select_from(events).where(*conditions)) or 0)
     rows = (
         await db.execute(
@@ -263,10 +287,15 @@ async def list_user_payments(
         else:
             amount, currency = None, None
         product = event.vendor_product_id or "unknown product"
+        card = event.event_type in cloudpayments.PAYMENT_EVENTS
         items.append(
             {
-                "title": _PAYMENT_TITLES.get(event.event_type, event.event_type),
-                "description": f"Adapty · {product} · +{event.tokens_granted} tokens",
+                "title": product if card else _PAYMENT_TITLES.get(event.event_type, event.event_type),
+                "description": (
+                    f"CloudPayments · +{event.tokens_granted} tokens"
+                    if card
+                    else f"Adapty · {product} · +{event.tokens_granted} tokens"
+                ),
                 "amount": amount,
                 "currency": currency,
                 "status": "success",
@@ -327,6 +356,7 @@ async def get_stats(
     events = ProcessedWebhookEvent
     payments, priced, total_usd = (
         await db.execute(
+            # Только покупки стора: RUB-платежи CloudPayments в USD-сумму не входят.
             select(func.count(), func.count(events.price_usd), func.sum(events.price_usd)).where(
                 events.event_type.in_(PREMIUM_ACTIVATION_EVENTS),
                 *_period(events.created_at, date_from, date_to),

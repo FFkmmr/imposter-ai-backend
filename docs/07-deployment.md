@@ -113,6 +113,7 @@ alembic upgrade head && python seed.py && uvicorn main:app --host 0.0.0.0 --port
 | Adapty | `ADAPTY_WEBHOOK_SECRET` (bearer, ADR-002) | сгенерирован на сервере |
 | БД | `POSTGRES_DB=imposter_ai`, `POSTGRES_USER=imposter`, `POSTGRES_PASSWORD` | пароль сгенерирован на сервере |
 | OpenAI | `OPENAI_API_KEY`, `OPENAI_MODEL` | внешний |
+| CloudPayments (необязательно) | `CLOUDPAYMENTS_*` (см. `.env.example`); app id и токен можно задать из CRM вместо `.env` | агрегатор BroadApps; не задано → оплата картой выключена |
 | Токеномика | `SUBSCRIPTION_PRODUCT_*`, `SUBSCRIPTION_TOKENS_*`, `SUBSCRIPTION_TOKENS_GRANT`, `AI_THEME_TOKEN_COST` | конфигурация (ADR-002/003) |
 | JWT | `JWT_PRIVATE_KEY_PATH=./keys/private.pem`, `JWT_PUBLIC_KEY_PATH=./keys/public.pem`, `JWT_ALGORITHM=RS256` | пути к ключам |
 

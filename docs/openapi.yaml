@@ -1525,6 +1525,114 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
+  /billing/cloudpayments/checkout:
+    post:
+      summary: Ссылка на оплату картой (RU, CloudPayments через агрегатор BroadApps)
+      description: |
+        `POST {CLOUDPAYMENTS_API_BASE}/payments/link` (multipart `app_id`, `product_id`, `user_id` = `users.id`,
+        `customer_email`, `Authorization: Bearer <api_token>`). Продукт — из каталога, из
+        `CLOUDPAYMENTS_PRODUCT_TOKENS` или код подписки (`day`/`week`/`month`/`year`, `_trial`/`_nottrial`).
+        Ошибки — `{"error": {"code", "message"}}`: `422 unknown_product`, `502 cloudpayments_upstream_unavailable`,
+        `503 cloudpayments_checkout_not_configured` (не задан app id или токен). Неизвестное устройство → `404`.
+      tags: [Billing (CloudPayments)]
+      parameters:
+        - $ref: '#/components/parameters/DeviceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [productId]
+              properties:
+                productId: {type: string, maxLength: 128, example: week_499_nottrial}
+                customerEmail: {type: string, maxLength: 320, nullable: true}
+      responses:
+        '200':
+          description: Ссылка выдана
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  paymentId: {type: string}
+                  paymentUrl: {type: string}
+                  status: {type: string, example: pending}
+                  expiresAt: {type: string, nullable: true}
+
+  /billing/cloudpayments/payments/{paymentId}:
+    get:
+      summary: Статус оплаты картой (RU)
+      description: |
+        Сначала журнал, затем `GET {API_BASE}/users/{users.id}/payments`. Ссылка связывается с платежом агрегатора;
+        оплаченный, но не начисленный платёж начисляется этим вызовом. Чужой или неизвестный платёж → `404`;
+        `502` — агрегатор недоступен; `503` — оплата картой не настроена.
+      tags: [Billing (CloudPayments)]
+      parameters:
+        - $ref: '#/components/parameters/DeviceId'
+        - {name: paymentId, in: path, required: true, schema: {type: string, maxLength: 128}}
+      responses:
+        '200':
+          description: Статус
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  paymentId: {type: string}
+                  status: {type: string, enum: [pending, credited, paid_not_credited, failed, expired]}
+                  productId: {type: string, nullable: true}
+                  kind: {type: string, enum: [tokens, subscription], nullable: true}
+                  creditsGranted: {type: integer, nullable: true}
+
+  /billing/cloudpayments/cancel:
+    post:
+      summary: Отменить RU-подписку
+      description: |
+        `GET {API_BASE}/users/{users.id}/subscriptions` → `POST /subscriptions/{id}/cancel` для активной. Premium
+        остаётся до `premium_expires_at`. Нет активной подписки — `canceled: false`. `502` / `503` — как у checkout.
+      tags: [Billing (CloudPayments)]
+      parameters:
+        - $ref: '#/components/parameters/DeviceId'
+      responses:
+        '200':
+          description: Результат
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  canceled: {type: boolean}
+                  status: {type: string, nullable: true}
+                  canceledAt: {type: string, nullable: true}
+                  alreadyCanceled: {type: boolean, nullable: true}
+                  willRenew: {type: boolean}
+
+  /billing/cloudpayments/webhook:
+    post:
+      summary: Вебхук агрегатора BroadApps (CloudPayments)
+      description: |
+        Публичный; подпись не проверяется — колбэк только триггер. Учитываются `Status=Completed` +
+        `OperationType=Payment`; пользователь — `AccountId`, иначе `Data.user_id` (`users.id` или `device_id`).
+        Сервер сам запрашивает `GET {API_BASE}/users/{id}/payments` своим токеном и начисляет платежи со статусом
+        из `CLOUDPAYMENTS_PAID_STATUSES`, свежее `CLOUDPAYMENTS_PAYMENT_FRESHNESS_HOURS`, с `payment_id`,
+        `product.code`, `product.payment_type`: `one_time` → токены пакета; `subscription` → premium до
+        `now + интервал из кода` (более длинное активное право не сокращается) + токены. Дедуп —
+        `processed_webhook_events.event_id = cp-txn:{payment_id}`; сумма и валюта платежа — в `price_local`/`currency`.
+        `200 {"code": 0}` на любой обработанный исход (в т.ч. неизвестный пользователь), `429` — лимит на IP,
+        `500` — токен не задан, агрегатор недоступен или сбой БД (агрегатор повторит).
+      tags: [Billing (CloudPayments)]
+      security: []
+      responses:
+        '200':
+          description: Обработано
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code: {type: integer, example: 0}
+
   /admin/users/tokens:
     post:
       summary: Пополнение токенов пользователю (admin)

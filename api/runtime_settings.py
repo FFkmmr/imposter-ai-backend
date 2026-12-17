@@ -3,6 +3,7 @@
 Значение читается из БД на каждом запросе, поэтому правка действует на всех воркерах
 со следующего запроса. Секреты и инфраструктура сюда не входят.
 """
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -19,6 +20,7 @@ SETTING = "setting"
 TARIFF = "tariff"
 AI_THEME_TARIFF_ID = "ai_theme"
 TARIFF_TOKENS_MAX = 1_000_000
+CLOUDPAYMENTS_APP_ID = "cloudpayments.app_id"
 
 
 class BadRequestError(ValueError):
@@ -42,7 +44,7 @@ def same_version(current: datetime | None, expected: datetime) -> bool:
 @dataclass(frozen=True)
 class SettingSpec:
     setting_id: str
-    kind: str  # "integer" | "model"
+    kind: str  # "integer" | "model" | "text"
     label: str
     group: str
     description: str
@@ -58,6 +60,16 @@ class SettingSpec:
             if not isinstance(value, str) or value not in self.options(settings):
                 raise BadRequestError(f"{self.setting_id} must be one of the declared options")
             return value
+        if self.kind == "text":
+            # Пустая строка допустима: «выключено».
+            if not isinstance(value, str):
+                raise BadRequestError(f"{self.setting_id} must be a string")
+            text = value.strip()
+            if len(text) > self.maximum:
+                raise BadRequestError(f"{self.setting_id} must be at most {self.maximum} characters")
+            if any(ch.isspace() or unicodedata.category(ch).startswith("C") for ch in text):
+                raise BadRequestError(f"{self.setting_id} must not contain whitespace or control characters")
+            return text
         if isinstance(value, bool) or not isinstance(value, (str, int)):
             raise BadRequestError(f"{self.setting_id} must be an integer")
         text = str(value).strip()
@@ -99,6 +111,17 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         lambda s: s.subscription_tokens_grant,
         0,
         TARIFF_TOKENS_MAX,
+    ),
+    SettingSpec(
+        CLOUDPAYMENTS_APP_ID,
+        "text",
+        "UUID CloudPayments",
+        "CloudPayments",
+        "Идентификатор приложения (app_id) в платёжном агрегаторе BroadApps (CLOUDPAYMENTS_APP_ID). "
+        "Оплата картой доступна, когда заданы и он, и API KEY CloudPayments.",
+        lambda s: s.cloudpayments_app_id.strip(),
+        0,
+        128,
     ),
 )
 _SPEC_BY_ID = {spec.setting_id: spec for spec in SETTING_SPECS}
@@ -150,6 +173,10 @@ def _setting_item(spec: SettingSpec, row: CrmOverride | None, settings: Any) -> 
         item["type"] = "enum"
         item["description"] = spec.description
         item["options"] = [{"value": m, "label": m} for m in spec.options(settings)]
+    elif spec.kind == "text":
+        item["type"] = "string"
+        item["description"] = spec.description
+        item["constraints"] = {"max_length": spec.maximum}
     else:
         item["type"] = "string"
         item["description"] = f"{spec.description} Допустимо: {spec.minimum}–{spec.maximum}."
